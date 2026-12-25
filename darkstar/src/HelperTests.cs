@@ -42,6 +42,8 @@ namespace Ohman {
 
         public static int Run() {
             Platforms.BoardOverride = "8E9A";
+            // GitHub's machines call themselves desktops, and Ohman drives no desktop. This test pretends to be a laptop.
+            typeof(Platforms).GetField("desktop", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static).SetValue(null, 0);
             UserFiles.Direct = true;
             var hw = new FakeLaptop();
             var s = new Settings { FirstRun = true, NoPersist = true };
