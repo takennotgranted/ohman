@@ -1,0 +1,77 @@
+diff --git a/src/Cpu.cs b/src/Cpu.cs
+index c9d282a..889394f 100644
+--- a/src/Cpu.cs
++++ b/src/Cpu.cs
+@@ -171,6 +171,7 @@ namespace Ohman {
+     sealed class IntelCpu : CpuRegisters {
+         const uint IA32_THERM_STATUS = 0x19C, IA32_TEMPERATURE_TARGET = 0x1A2, IA32_PACKAGE_THERM_STATUS = 0x1B1;
+         const uint MSR_RAPL_POWER_UNIT = 0x606, MSR_PKG_POWER_LIMIT = 0x610, MSR_PKG_ENERGY_STATUS = 0x611;
++        const int MaxWatts = 210;                   // the most the hub sets on this laptop (PL2)
+         const uint MSR_PLATFORM_INFO = 0xCE;
+         int tjMax;
+         bool baseTried;
+@@ -191,8 +192,8 @@ namespace Ohman {
+                     firstLimit = v; firstKnown = true;
+                     Log.Write("cpu limits before Ohman: PL1 " + ((v & 0x7FFF) * powerUnit).ToString("0") + " W, PL2 " + (((v >> 32) & 0x7FFF) * powerUnit).ToString("0") + " W");
+                 }
+-                // The value is OGH's own for this mode (Platforms.CpuLimits); 15..125 W is a sanity bound, PL2 never under PL1.
+-                double w1 = Math.Max(15, Math.Min(125, pl1)), w2 = Math.Max(w1, Math.Min(125, pl2));
++                // The value is OGH's own for this mode (Platforms.CpuLimits); 15..MaxWatts is a sanity bound, PL2 never under PL1.
++                double w1 = Math.Max(15, Math.Min(MaxWatts, pl1)), w2 = Math.Max(w1, Math.Min(MaxWatts, pl2));
+                 ulong u1 = (ulong)Math.Round(w1 / powerUnit) & 0x7FFF, u2 = (ulong)Math.Round(w2 / powerUnit) & 0x7FFF;
+                 // Time windows and clamp bits stay as the firmware set them; only the two limits and their enables move.
+                 ulong nv = (v & ~LimitBits) | u1 | (1ul << 15) | (u2 << 32) | (1ul << 47);
+diff --git a/src/Engine.cs b/src/Engine.cs
+index cdb13db..1bab814 100644
+--- a/src/Engine.cs
++++ b/src/Engine.cs
+@@ -39,7 +39,7 @@ namespace Ohman {
+                 case "CurveRamp": if (Settings.TryInt(v, out n)) CurveRamp = Math.Max(1, Math.Min(10, n)); break;
+                 case "Fan1": if (Settings.TryInt(v, out n)) Fan1 = n; break;
+                 case "Fan2": if (Settings.TryInt(v, out n)) Fan2 = n; break;
+-                case "TdpOffset": if (Settings.TryInt(v, out n)) TdpOffset = Math.Max(0, Math.Min(30, n)); break;   // the engine clamps again to the profile's range
++                case "TdpOffset": if (Settings.TryInt(v, out n)) TdpOffset = Math.Max(0, Math.Min(95, n)); break;   // the engine clamps again to the profile's range
+                 case "Gpu": if (Settings.TryInt(v, out n)) Gpu = (GpuLevel)Math.Max(0, Math.Min(2, n)); break;
+                 case "GpuAuto": if (bool.TryParse(v, out b)) GpuAuto = b; break;
+             }
+diff --git a/src/Hardware.cs b/src/Hardware.cs
+index dfda893..8065c77 100644
+--- a/src/Hardware.cs
++++ b/src/Hardware.cs
+@@ -238,11 +238,14 @@ namespace Ohman {
+         // Exactly 0 is off. Anything negative is a sentinel that escaped from somewhere above, and the safe
+         // reading of "I do not know" is the floor, never stopped.
+         static int Level(int v) { return v == 0 ? 0 : Math.Max(AbsoluteFloor, Math.Min(255, v)); }
++        public static bool ThirdFan;
+         public void SetFanLevels(int fan1, int fan2) {
+             // OGH on this machine sends a 128-byte buffer with the two levels in front; mirror it exactly.
+             var d = new byte[128];
+             d[0] = (byte)Level(fan1);
+             d[1] = (byte)Level(fan2);
++            // Darkstar has a third fan: the hub writes three levels there, and a zero in the third place could stop it.
++            if (ThirdFan) d[2] = Math.Max(d[0], d[1]);
+             Call(OP_FAN_LEVEL_SET, d, 0);
+         }
+ 
+diff --git a/src/Platform.cs b/src/Platform.cs
+index afc6064..0efe4fe 100644
+--- a/src/Platform.cs
++++ b/src/Platform.cs
+@@ -304,6 +304,8 @@ namespace Ohman {
+             { "8D2F", new UnleashedSpec { Gain = 30 } },
+             // OMEN Transcend 14 (2025): found and first run by 1autcA (#62).
+             { "8E41", new UnleashedSpec() },
++            // Darkstar (OMEN MAX, 8E9A): its own hub log, 2026-12: 0x1A {255,4,0,0}, budget 155 in Unleashed and 60 everywhere else.
++            { "8E9A", new UnleashedSpec { Gain = 95, GainOnlyHere = true } },
+         };
+ 
+         sealed class CpuLimitSpec { public CpuLimitRoute Via; public int[] Pl1; public int Pl2; public bool NoConcurrent; }
+@@ -312,6 +314,8 @@ namespace Ohman {
+             // OMEN 16-xd0 (Ryzen 7 7840HS). OGH: IsTppSupport = False, so it never sends the concurrent byte, and
+             // sends 0x29 {PL, PL, FF, FF} with PL 55 in Eco and L2, 60 in L7; three owners' logs agree (#21, #30, #39).
+             { "8BCD", new CpuLimitSpec { Via = CpuLimitRoute.Mailbox, Pl1 = new[] { 55, 55, 60 }, NoConcurrent = true } },
++            // Darkstar (8E9A): its own hub log, 2026-12: PL1 55 in Eco and L2, 160 in L7 and L8, PL2 210 throughout.
++            { "8E9A", new CpuLimitSpec { Via = CpuLimitRoute.Msr, Pl1 = new[] { 55, 55, 160 }, Pl2 = 210 } },
+             // OMEN Transcend 14 (2025) is a candidate: OGH sets PL1 45 in L2 and 65 in L7/L8 (PL2 77) by MSR, and
+             // unmanaged 0x610 reads 65 / 77, so Balanced runs about 20 W over OGH's. Not enabled: lowering every
+             // owner's Balanced is a product decision, and Eco has a single source (PR #62's log).
