@@ -1,28 +1,5 @@
-diff --git a/src/Cpu.cs b/src/Cpu.cs
-index c9d282a..889394f 100644
---- a/src/Cpu.cs
-+++ b/src/Cpu.cs
-@@ -171,6 +171,7 @@ namespace Ohman {
-     sealed class IntelCpu : CpuRegisters {
-         const uint IA32_THERM_STATUS = 0x19C, IA32_TEMPERATURE_TARGET = 0x1A2, IA32_PACKAGE_THERM_STATUS = 0x1B1;
-         const uint MSR_RAPL_POWER_UNIT = 0x606, MSR_PKG_POWER_LIMIT = 0x610, MSR_PKG_ENERGY_STATUS = 0x611;
-+        const int MaxWatts = 210;                   // the most the hub sets on this laptop (PL2)
-         const uint MSR_PLATFORM_INFO = 0xCE;
-         int tjMax;
-         bool baseTried;
-@@ -191,8 +192,8 @@ namespace Ohman {
-                     firstLimit = v; firstKnown = true;
-                     Log.Write("cpu limits before Ohman: PL1 " + ((v & 0x7FFF) * powerUnit).ToString("0") + " W, PL2 " + (((v >> 32) & 0x7FFF) * powerUnit).ToString("0") + " W");
-                 }
--                // The value is OGH's own for this mode (Platforms.CpuLimits); 15..125 W is a sanity bound, PL2 never under PL1.
--                double w1 = Math.Max(15, Math.Min(125, pl1)), w2 = Math.Max(w1, Math.Min(125, pl2));
-+                // The value is OGH's own for this mode (Platforms.CpuLimits); 15..MaxWatts is a sanity bound, PL2 never under PL1.
-+                double w1 = Math.Max(15, Math.Min(MaxWatts, pl1)), w2 = Math.Max(w1, Math.Min(MaxWatts, pl2));
-                 ulong u1 = (ulong)Math.Round(w1 / powerUnit) & 0x7FFF, u2 = (ulong)Math.Round(w2 / powerUnit) & 0x7FFF;
-                 // Time windows and clamp bits stay as the firmware set them; only the two limits and their enables move.
-                 ulong nv = (v & ~LimitBits) | u1 | (1ul << 15) | (u2 << 32) | (1ul << 47);
 diff --git a/src/Engine.cs b/src/Engine.cs
-index cdb13db..1bab814 100644
+index cdb13db..c9c7335 100644
 --- a/src/Engine.cs
 +++ b/src/Engine.cs
 @@ -39,7 +39,7 @@ namespace Ohman {
@@ -34,30 +11,394 @@ index cdb13db..1bab814 100644
                  case "Gpu": if (Settings.TryInt(v, out n)) Gpu = (GpuLevel)Math.Max(0, Math.Min(2, n)); break;
                  case "GpuAuto": if (bool.TryParse(v, out b)) GpuAuto = b; break;
              }
+@@ -504,7 +504,7 @@ namespace Ohman {
+         /// <summary>Unleashed's extra budget is not sent on battery, nor with the charger in and the battery under OGH's
+         /// own minimum: past what the charger gives it comes out of the battery, and a long game would empty it.</summary>
+         public bool GainHeld { get { return ModeIndex == Unleashed && (OnBattery || (BatteryPercent >= 0 && BatteryPercent < UnleashedMinBattery)); } }
+-        public int CurrentTdp { get { return BaseTdp + (!HasPowerGain || GainHeld ? 0 : Math.Max(0, Math.Min(MaxOffset, S.TdpOffset))); } }   // clamped here too: the file is hand-editable
++        public int CurrentTdp { get { return Math.Min(P.TdpCap > 0 ? P.TdpCap : 255, BaseTdp + (!HasPowerGain || GainHeld ? 0 : Math.Max(0, Math.Min(MaxOffset, S.TdpOffset)))); } }   // clamped here too: the file is hand-editable
+         public uint KeyId { get { return S.KeyId != 0 ? S.KeyId : P.KeyEventId; } }       // learned value wins, else the profile's
+         public uint KeyData { get { return S.KeyId != 0 ? S.KeyData : P.KeyEventData; } }
+         public GpuLevel EffectiveGpu { get { return S.GpuAuto ? GpuForMode(ModeIndex) : S.Gpu; } }
+@@ -617,7 +617,7 @@ namespace Ohman {
+                         // the next (#81), and 8D40 failed it in its support run (#91), so its GPU stayed at the default limit
+                         // while OGH set it to Max. Ask again from the heartbeat until it answers either way.
+                         catch (Exception ex) { gpuProbePending = true; Log.Write("generic: GPU power query failed (" + ex.Message + "); asking again while the GPU is awake"); }
+-                        try { int top = Hw.GetFanTableMax(); if (top > g.Curve.Ceiling) g.Curve.Rescale(top); } catch { }
++                        if (!g.FixedCeiling) try { int top = Hw.GetFanTableMax(); if (top > g.Curve.Ceiling) g.Curve.Rescale(top); } catch { }
+                         P = g;
+                         Supported = true;
+                         Generic = true;
+@@ -652,14 +652,16 @@ namespace Ohman {
+             if (S.SuppressOgh && !Hw.IsDemo && Supported) { KillOgh(); new Thread(delegate() { SetOghTasks(true); }) { IsBackground = true }.Start(); }
+             if (S.EcoOnBattery && OnBattery && ModeIndex != 0) { ecoForcedByBattery = true; modeBeforeBattery = ModeIndex; S.SavedModeOverride = modeBeforeBattery; S.ModeIndex = 0; Log.Write("on battery at start: Eco (user mode " + ModeNames[modeBeforeBattery] + " kept)"); }
+             // a mode's custom curve starts as this model's own curve; before the profile is known there is nothing to copy
+-            foreach (var m in S.Modes) {
+-                if (m.CurveLevels == null) m.CurveLevels = VendorCurveAt(false);
+-                if (m.GpuCurveLevels == null) m.GpuCurveLevels = VendorCurveAt(true);
++            for (int i = 0; i < S.Modes.Length; i++) {
++                var m = S.Modes[i];
++                if (m.CurveLevels == null) m.CurveLevels = VendorCurveAt(false, i);
++                if (m.GpuCurveLevels == null) m.GpuCurveLevels = VendorCurveAt(true, i);
+             }
+             InitLight(true);
+             ApplyRefreshRate(OnBattery);
+             NoteFanMode(S.Fan);
+             curveWaitUntil = NowUtc.AddSeconds(FirstReadingWaitSec);
++            FreshStart();
+             ApplyAll(false);
+             if (Scripted) return;               // no key watcher and no timers: the script turns them by hand (ScriptedTick)
+             StartKeyWatcher();
+@@ -699,6 +701,7 @@ namespace Ohman {
+             return true;
+         }
+         void FanTick() {
++            NoteTick();
+             if (!BiosOk && !Hw.IsDemo) return;
+             if (ReadOnly) return;   // nothing to keep alive; a Max that never started must not toast its end (#83)
+             bool leaveMax = false;
+@@ -878,6 +881,22 @@ namespace Ohman {
+             } catch (Exception ex) { Log.Write("park fans: " + ex.Message); }
+         }
+ 
++        /// <summary>The last thing a crashing helper does. No locks: the thread that crashed may be holding them. Each step stands
++        /// alone, so one that fails does not keep the fans from being handed back.</summary>
++        public void CrashHandBack() {
++            stopping = true;
++            if (!BiosOk || Simulated || ReadOnly) return;
++            int level = Math.Max(P.Curve.Fallback, Math.Max(curLevel1, curLevel2));
++            byte m = ModeIndex == Unleashed ? P.ModePerformance : ModeByte;
++            Bare("max fan off", delegate { Hw.SetMaxFan(false); });
++            Bare("fan level " + level, delegate { Hw.SetFanLevels(level, level); });
++            Bare("fans to the firmware", delegate { Hw.SetMode(m, true); });
++            if (P.HasPowerGain) Bare("budget", delegate { Hw.SetConcurrentTdp(BaseTdp); });
++        }
++        static void Bare(string what, Action a) {
++            try { a(); Log.Write("crash hand-back: " + what); } catch (Exception ex) { Log.Write("crash hand-back: " + what + " failed: " + ex.Message); }
++        }
++
+         /// <summary>Set stopping under applySync so a re-apply waiting on the lock sees it, but never wait on the lock
+         /// for long: a firmware call that hangs in a fan tick must not hang quitting with it.</summary>
+         void MarkStopping() {
+@@ -1000,6 +1019,7 @@ namespace Ohman {
+         /// walk it away from the table it was checked against, so there only the ceiling moves.</summary>
+         int pristineCeiling;
+         void ApplyMeasuredCeiling() {
++            if (P.FixedCeiling) { pristineCeiling = P.Curve.Ceiling; return; }
+             if (P == null || P.Curve == null) return;
+             // The verified profiles are one shared static instance, so a ceiling written straight onto it
+             // outlives the setting that asked for it: Reset clears FanCeilingSeen and the next Init would
+@@ -1051,7 +1071,7 @@ namespace Ohman {
+         }
+         public void NoteFanLevels(int[] f) {
+             if (f == null || f.Length < 2) return;
+-            lock (ceilingSync) { recentFans = new[] { f[0], f[1] }; recentFansAt = NowUtc; }
++            lock (ceilingSync) { recentFans = (int[])f.Clone(); recentFansAt = NowUtc; }
+             if (P == null || P.Curve == null) return;
+             // The UI sensor poll and the guard timer both land here, and the counters below are a sequence, not
+             // one value: interleaved they lose increments and reset each other mid-test.
+@@ -1076,7 +1096,7 @@ namespace Ohman {
+                     lastFanWrite = DateTime.MinValue;   // the Max keep-alive re-sends on its next tick; the guard re-sends every tick
+                 }
+             }
+-            if (seen == 0) return;
++            if (seen == 0 || P.FixedCeiling) return;
+             if (seen > sessionFanHigh && seen < 100) sessionFanHigh = seen;
+             // Only while asking for everything. Any lower and a low reading says nothing about the limit. A max flag
+             // not yet seen to work counts for nothing: on firmware that ignores it, these readings are the curve's.
+@@ -1187,7 +1207,7 @@ namespace Ohman {
+             // A temperature that is merely missing, GPU awake, keeps the linked fallback.
+             if (!curve.Linked && GpuAsleep && double.IsNaN(gpu) && curve.GpuTemps != null && curve.GpuTemps.Length > 0) gpu = curve.GpuTemps[0];
+             int[] t = curve.Target(cpu, gpu, ir);
+-            if (CpuBlind) { t[0] = Math.Max(t[0], curve.Fallback); t[1] = Math.Max(t[1], curve.Fallback); }
++            if (CpuBlind || CpuLost) { t[0] = Math.Max(t[0], curve.Fallback); t[1] = Math.Max(t[1], curve.Fallback); }
+             return t;
+         }
+         int fanWriteFailures;
+@@ -1668,9 +1688,16 @@ namespace Ohman {
+                 else if (!CpuBlind && curLevel1 < 0 && curLevel2 < 0 && NowUtc < curveWaitUntil) { firstWritePending = true; return; }
+             }
+             if (firstWritePending) { firstWritePending = false; immediate = true; }   // the first write goes straight to the target, as the apply it stood in for would have
++            bool lost = CpuLost;
++            if (lost != lostNoted) {
++                lostNoted = lost;
++                if (lost) immediate = true;             // straight to the fallback, not a step at a time
++                Log.Write(lost ? "cpu temperature: no fresh reading for " + LostAfter + " s; the fans hold at least level " + P.Curve.Fallback + ", and go to max after " + LostMaxAfter + " s"
++                               : "cpu temperature: fresh readings again");
++            }
+             if (immediate) { smoothCpu = CpuTemp; smoothGpu = GpuTemp; cpuGone = gpuGone = 0; }
+             else { smoothCpu = Smooth(CpuTemp, smoothCpu, ref cpuGone); smoothGpu = Smooth(GpuTemp, smoothGpu, ref gpuGone); }
+-            FanCurve curve = S.Fan == FanMode.Custom ? CustomCurve() : P.Curve;
++            FanCurve curve = S.Fan == FanMode.Custom ? CustomCurve() : AutoCurve(ModeIndex);
+             // Every BIOS call runs firmware code in the ACPI driver, and this one ran every 5 s for a number the
+             // curve throws away wherever UseChassis is off (every generic board). Ask only when the curve uses it;
+             // otherwise show the guard's last reading of the same sensor, which costs nothing (#72).
+@@ -1697,6 +1724,7 @@ namespace Ohman {
+                 // +1: the tick is 5 s and lands a few ms either side, so 10 s means the second tick, not the third
+                 if ((NowUtc - spinUpSince).TotalSeconds + 1 < S.Cur.CurveRamp) n1 = n2 = 0;
+             }
++            if (lost) { n1 = Math.Max(n1, curLevel1); n2 = Math.Max(n2, curLevel2); }     // not knowing is never a reason to slow down
+             bool changed = n1 != curLevel1 || n2 != curLevel2;
+             bool refresh = (NowUtc - lastFanWrite).TotalSeconds >= 30;     // keep-alive even when steady
+             // a change smaller than the deadband is not worth a write, unless it is on its way up or we are refreshing
+@@ -1728,11 +1756,13 @@ namespace Ohman {
+                 UseChassis = P.Curve.UseChassis, Linked = S.Cur.CurveLinked };
+         }
+         /// <summary>The vendor curve sampled at the editor's temperatures, for the dashed reference line.</summary>
+-        public int[] VendorCurveAt(bool gpu) {
++        public int[] VendorCurveAt(bool gpu, int mode = -1) {
+             var r = new int[CurveTemps.Length];
+-            for (int i = 0; i < r.Length; i++) r[i] = gpu ? P.Curve.Target(double.NaN, CurveTemps[i], double.NaN)[0] : P.Curve.Target(CurveTemps[i], double.NaN, double.NaN)[0];
++            FanCurve c = AutoCurve(mode < 0 ? ModeIndex : mode);
++            for (int i = 0; i < r.Length; i++) r[i] = gpu ? c.Target(double.NaN, CurveTemps[i], double.NaN)[0] : c.Target(CurveTemps[i], double.NaN, double.NaN)[0];
+             return r;
+         }
++        FanCurve AutoCurve(int mode) { return mode >= 2 && P.FastCurve != null ? P.FastCurve : P.Curve; }
+         /// <summary>The mode's own six points for the CPU fan, or for the GPU fan when the curves are unlinked.</summary>
+         public void SetCurve(int[] levels, bool gpu) {
+             if (levels == null || levels.Length != CurveTemps.Length) return;
+@@ -2100,7 +2130,24 @@ namespace Ohman {
+         public int ReadChassis() { return Ask(chassisReading, Hw.GetTemperature, -1); }
+ 
+         public volatile bool GuardActive;
+-        public double CpuTemp = double.NaN;               // set by the UI sensor loop; the median of three readings
++        /// <summary>Set by the sensor loop, the median of three readings. Reads as unknown once the last real one is LostAfter
++        /// seconds old: a sensor loop that hangs would otherwise leave its last number standing for ever.</summary>
++        public double CpuTemp { get { return CpuLost ? double.NaN : cpuTemp; } set { cpuTemp = value; if (!double.IsNaN(value)) cpuAt = Mono(); } }
++        double cpuTemp = double.NaN, cpuAt = double.NaN, tickAt = double.NaN;      // seconds on a clock nobody can set back
++        public const int LostAfter = 15, LostMaxAfter = 60;
++        bool lostNoted;
++        double Mono() { return Scripted ? (ScriptedNow - DateTime.MinValue).TotalSeconds : System.Diagnostics.Stopwatch.GetTimestamp() / (double)System.Diagnostics.Stopwatch.Frequency; }
++        public double CpuAge { get { return double.IsNaN(cpuAt) ? 0 : Mono() - cpuAt; } }
++        public bool CpuLost { get { return CpuAge > LostAfter; } }
++        /// <summary>After a start or a wake the sensors need a moment, so the age counts from here.</summary>
++        void FreshStart() { cpuAt = Mono(); }
++        /// <summary>Called by every timer there is. None of them running for a while means the laptop slept, which is not a
++        /// sensor that died; one of them hanging does not look like sleep, because the others keep calling.</summary>
++        public void NoteTick() {
++            double now = Mono();
++            if (now - tickAt > 25) { FreshStart(); Log.Write("woke after " + (now - tickAt).ToString("0") + " s"); }
++            tickAt = now;
++        }
+         public double CpuTempNow = double.NaN;            // the single reading behind it, for the report when somebody says it jumps
+         public int GuardChassis = -1;
+         DateTime guardSafeSince = DateTime.MinValue;
+@@ -2146,6 +2193,28 @@ namespace Ohman {
+             if (GuardActive) lock (applySync) GuardFans();
+             Changed();
+         }
++        // One count per fan: added together, one fan at speed hides another that has stopped.
++        readonly int[] stillTicks = new int[3];
++        const int StillLevel = 5, StillTicks = 3;     // under about 500 rpm on three looks ten seconds apart
++        /// <summary>The third fan has reported a speed at least once, so a zero from it means something.</summary>
++        public bool ThirdSeen;
++        bool thirdMuteNoted;
++        /// <summary>The fan (1 to 3) that was told to run and has stood still for 20 seconds, or 0.</summary>
++        int StillFan(int[] f) {
++            int third = Bios.ThirdFan ? Bios.ThirdFor(curLevel1, curLevel2, ModeByte) : 0, found = 0;
++            if (f.Length > 2 && f[2] >= StillLevel) ThirdSeen = true;
++            for (int i = 0; i < stillTicks.Length; i++) {
++                bool asked = !FansByBios && (maxFlagOn || (i == 0 ? curLevel1 : i == 1 ? curLevel2 : third) > 0);
++                if (i >= f.Length || !asked || f[i] < 0 || f[i] >= StillLevel) { stillTicks[i] = 0; continue; }
++                if (++stillTicks[i] < StillTicks) continue;
++                if (i == 2 && !ThirdSeen) {
++                    if (!thirdMuteNoted) { thirdMuteNoted = true; Log.Write("third fan: told to run and reads " + f[2] + ". It has never reported a speed, so this laptop may not report it; check by ear"); }
++                    continue;
++                }
++                if (found == 0) found = i + 1;
++            }
++            return found;
++        }
+         bool guardStalled;
+         /// <summary>What the guard holds the fans at. A stalled fan gets max whatever the setting says: a level
+         /// the fan is not taking is not a level, and max is the one command with its own path.</summary>
+@@ -2168,7 +2237,7 @@ namespace Ohman {
+         /// the curve's target (its fallback when no temperature is known). The caller holds applySync.</summary>
+         int[] ModeWants() {
+             if (S.Fan == FanMode.Manual) return new[] { S.Fan1, S.Fan2 };
+-            FanCurve curve = S.Fan == FanMode.Custom ? CustomCurve() : P.Curve;
++            FanCurve curve = S.Fan == FanMode.Custom ? CustomCurve() : AutoCurve(ModeIndex);
+             double ir = curve.UseChassis && GuardChassis >= 0 ? GuardChassis : double.NaN;
+             return TargetFor(curve, CpuTemp, GpuTemp, ir);
+         }
+@@ -2179,6 +2248,7 @@ namespace Ohman {
+             Changed();
+         }
+         void GuardTick() {
++            NoteTick();
+             if (!BiosOk || Simulated || ReadOnly || stopping) return;      // read-only boards: nothing to force, the firmware's own limits apply
+             if (!S.Guard) {
+                 if (GuardActive) { GuardActive = false; guardSafeSince = DateTime.MinValue; guardStalled = false; guardIgnoredTicks = guardHotTicks = guardWarmTicks = guardCpuHotTicks = 0; curLevel1 = curLevel2 = -1; lock (applySync) { if (!stopping) { ApplyFanCore(); lastFanWrite = NowUtc; } } Changed(); }
+@@ -2196,6 +2266,8 @@ namespace Ohman {
+                 lock (applySync) { f = ReadFans(); c = ReadChassis(); }
+                 NoteFanLevels(f);
+                 if (f == null) f = new[] { -1, -1 };
++                int still = StillFan(f);
++                bool blind = CpuAge >= LostMaxAfter && !FansByBios;
+                 GuardChassis = c;
+                 double t = CpuTemp;
+                 bool cpuKnown = !double.IsNaN(t);
+@@ -2222,15 +2294,17 @@ namespace Ohman {
+                 // few seconds is a CPU doing its job and the firmware throttles it long before it comes to harm.
+                 if (stalled) guardHotTicks++; else guardHotTicks = 0;
+                 if (hot) guardCpuHotTicks++; else guardCpuHotTicks = 0;
+-                bool engage = (stalled && guardHotTicks >= 2) || (hot && guardCpuHotTicks * 10 >= P.Guard.CpuHotSeconds);
++                bool oneStill = still > 0 && cpuKnown && t >= P.Guard.StallCpu;
++                bool engage = (stalled && guardHotTicks >= 2) || oneStill || blind || (hot && guardCpuHotTicks * 10 >= P.Guard.CpuHotSeconds);
++                stalled |= oneStill;
+                 if (engage && !GuardActive) {
+                     GuardActive = true;
+                     guardStalled = stalled;
+                     guardSafeSince = DateTime.MinValue;
+-                    Log.Write("THERMAL GUARD engaged: cpu=" + (cpuKnown ? t.ToString("0") : "?") + " ambient=" + c + " fans=" + f[0] + "/" + f[1] + (stalled ? " (stalled)" : ""));
++                    Log.Write("THERMAL GUARD engaged: cpu=" + (cpuKnown ? t.ToString("0") : "?") + " ambient=" + c + " fans=" + string.Join("/", f) + (oneStill ? " (fan " + still + " stands still)" : stalled ? " (stalled)" : blind ? " (no temperature)" : ""));
+                     // "ambient", matching the Home page. Same 0x23 index 1 either way; HP's own device library calls it
+                     // Ambient and Ohman called it chassis for a year, so the two lines disagreed on screen.
+-                    Fire(Toast, stalled ? "Thermal guard: the fans are not turning, fans to max" : "Thermal guard: CPU at " + t.ToString("0") + "° for a minute, fans to max", true);
++                    Fire(Toast, oneStill ? "Fan " + still + " is not turning, the others go to max" : stalled ? "Thermal guard: the fans are not turning, fans to max" : blind ? "No processor temperature for a minute, fans to max" : "Thermal guard: CPU at " + t.ToString("0") + "° for a minute, fans to max", true);
+                     lock (applySync) { if (!stopping) GuardFans(); }
+                     Changed();
+                 } else if (GuardActive) {
+@@ -2238,16 +2312,16 @@ namespace Ohman {
+                     // readback should be nowhere near zero. When it is, the command is not arriving, and a guard
+                     // that keeps reporting "fans to max" while the machine sits at 98 C is worse than no guard.
+                     // 1.1 did exactly that for minutes. It cannot fix this from here, but it must not be quiet.
+-                    if (f[0] >= 0 && f[1] >= 0 && (f[0] + f[1]) < P.Guard.StallLevelSum) guardIgnoredTicks++; else guardIgnoredTicks = 0;
++                    if (still > 0 || (f[0] >= 0 && f[1] >= 0 && (f[0] + f[1]) < P.Guard.StallLevelSum)) guardIgnoredTicks++; else guardIgnoredTicks = 0;
+                     if (guardIgnoredTicks == 3) {
+                         Log.Write("THERMAL GUARD is being ignored: commanded every tick and the firmware still reports "
+-                            + f[0] + "/" + f[1] + ". Fan commands are not reaching the fans.");
++                            + string.Join("/", f) + ". Fan commands are not reaching the fans.");
+                         Fire(Toast, "The fans are not answering the thermal guard. Save your work and restart the machine.", true);
+                         // A level the fans are not taking is not a level. Max has its own command path; try it.
+                         guardStalled = true;
+                         lock (applySync) { if (!stopping) GuardFans(); }
+                     }
+-                    bool safe = !cpuKnown || t < GuardCpuSafe;
++                    bool safe = cpuKnown && t < GuardCpuSafe && !oneStill;      // not knowing is not the same as cool
+                     // One warm sample no longer restarts the minute. A sensor sitting a degree under its own
+                     // threshold crosses it now and then, and requiring sixty unbroken seconds meant the guard
+                     // could hold maximum fan on a machine that had already cooled, indefinitely.
+@@ -2272,6 +2346,7 @@ namespace Ohman {
+         public void OnResume() {
+             // firmware state is lost across sleep; re-apply after the WMI provider is back
+             waking = true;
++            FreshStart();
+             new Thread(delegate() {
+                 Thread.Sleep(4000);
+                 lock (applySync) {
 diff --git a/src/Hardware.cs b/src/Hardware.cs
-index dfda893..8065c77 100644
+index dfda893..5fa4422 100644
 --- a/src/Hardware.cs
 +++ b/src/Hardware.cs
-@@ -238,11 +238,14 @@ namespace Ohman {
+@@ -179,15 +179,20 @@ namespace Ohman {
+             return -1;
+         }
+         public int GetFanTableMax() {
+-            var d = Call(OP_FAN_TABLE_GET, Z4, 128);
++            return TableTop(Call(OP_FAN_TABLE_GET, Z4, 128));
++        }
++        /// <summary>Highest level of the first two fans. A row is one level per fan and a noise figure, so three fans make rows
++        /// of four bytes; read as three, the third fan's 81 passes for a level of the first two.</summary>
++        public static int TableTop(byte[] d) {
+             if (d.Length < 2) return -1;
+-            int n = Math.Min((int)d[1], 40), top = -1;
+-            for (int i = 0; i < n; i++) { int o = 2 + 3 * i; if (o + 1 >= d.Length) break; top = Math.Max(top, Math.Max(d[o], d[o + 1])); }
++            int row = d[0] == 3 ? 4 : 3, n = Math.Min((int)d[1], 40), top = -1;
++            for (int i = 0; i < n; i++) { int o = 2 + row * i; if (o + row > d.Length) break; top = Math.Max(top, Math.Max(d[o], d[o + 1])); }
+             return top;
+         }
+ 
+         public int[] GetFanLevels() {
+             var d = Call(OP_FAN_LEVEL_GET, Z4, 128);
++            if (ThirdFan) return new int[] { d.Length > 0 ? d[0] : -1, d.Length > 1 ? d[1] : -1, d.Length > 2 ? d[2] : -1 };
+             return new int[] { d.Length > 0 ? d[0] : -1, d.Length > 1 ? d[1] : -1 };
+         }
+ 
+@@ -222,7 +227,8 @@ namespace Ohman {
+         }
+ 
+         // Decompiled from OGH PerformanceControlHelper.SetFanMode: {0xFF, mode, Convert.ToByte(fanControlByBios), 0}
+-        public void SetMode(byte mode, bool fanControlByBios) { Call(OP_SET_MODE, new byte[] { 0xFF, mode, (byte)(fanControlByBios ? 1 : 0), 0 }, 0); }
++        public void SetMode(byte mode, bool fanControlByBios) { Call(OP_SET_MODE, new byte[] { 0xFF, mode, (byte)(fanControlByBios ? 1 : 0), 0 }, 0); lastMode = mode; }
++        volatile byte lastMode;
+ 
+ 
+         public void SetMaxFan(bool on) { Call(OP_MAX_FAN_SET, new byte[] { (byte)(on ? 1 : 0) }, 0); }
+@@ -238,13 +244,28 @@ namespace Ohman {
          // Exactly 0 is off. Anything negative is a sentinel that escaped from somewhere above, and the safe
          // reading of "I do not know" is the floor, never stopped.
          static int Level(int v) { return v == 0 ? 0 : Math.Max(AbsoluteFloor, Math.Min(255, v)); }
+-        public void SetFanLevels(int fan1, int fan2) {
+-            // OGH on this machine sends a 128-byte buffer with the two levels in front; mirror it exactly.
++        /// <summary>Darkstar has a third fan. In 4,907 logged commands the hub sent it only 0 or 81 (and 167, which reverses
++        /// it to blow out dust): always 0 in Eco and Balanced, where the other two never went over 40; in Performance 0 up to
++        /// 37 and 81 from 39; in Unleashed 81. Nothing else is ever sent.</summary>
 +        public static bool ThirdFan;
-         public void SetFanLevels(int fan1, int fan2) {
-             // OGH on this machine sends a 128-byte buffer with the two levels in front; mirror it exactly.
++        public const int TopLevel = 64, ThirdOn = 81;       // the highest the hub sent the first two; 128 and up mean reverse
++        public static int ThirdFor(int fan1, int fan2, byte mode) {
++            bool fast = mode == 0x31 || mode == 0x04;
++            return Math.Max(fan1, fan2) >= (fast ? 38 : 41) ? ThirdOn : 0;
++        }
++        public static byte[] FanBytes(int fan1, int fan2, byte mode) {
++            // OGH on this machine sends a 128-byte buffer with the levels in front; mirror it exactly.
              var d = new byte[128];
              d[0] = (byte)Level(fan1);
              d[1] = (byte)Level(fan2);
-+            // Darkstar has a third fan: the hub writes three levels there, and a zero in the third place could stop it.
-+            if (ThirdFan) d[2] = Math.Max(d[0], d[1]);
-             Call(OP_FAN_LEVEL_SET, d, 0);
+-            Call(OP_FAN_LEVEL_SET, d, 0);
++            if (ThirdFan) {
++                d[0] = Math.Min(d[0], (byte)TopLevel);
++                d[1] = Math.Min(d[1], (byte)TopLevel);
++                d[2] = (byte)ThirdFor(d[0], d[1], mode);
++            }
++            return d;
          }
++        public void SetFanLevels(int fan1, int fan2) { Call(OP_FAN_LEVEL_SET, FanBytes(fan1, fan2, lastMode), 0); }
  
+         public void SetConcurrentTdp(int watts) {
+             Call(OP_CPU_POWER_SET, new byte[] { 0xFF, 0xFF, 0xFF, (byte)Math.Max(0, Math.Min(255, watts)) }, 0);
 diff --git a/src/Platform.cs b/src/Platform.cs
-index afc6064..0efe4fe 100644
+index afc6064..f21c96a 100644
 --- a/src/Platform.cs
 +++ b/src/Platform.cs
-@@ -304,6 +304,8 @@ namespace Ohman {
+@@ -32,6 +32,11 @@ namespace Ohman {
+         public int CpuPl2;                  // 0 = the same as PL1, which is what OGH's 0x29 payload carries on AMD
+         public CpuLimitRoute CpuLimitVia = CpuLimitRoute.None;
+         public FanCurve Curve = FanCurve.Transcend14();
++        // Darkstar: a second curve for Performance and Unleashed (null = Curve everywhere), a top fan level that is known and
++        // not to be learned or read from the fan table, and the most the shared budget may ever be (0 = no limit of its own).
++        public FanCurve FastCurve;
++        public bool FixedCeiling;
++        public int TdpCap;
+         public int RpmPerLevel = 100;       // what one fan level is worth on screen; 0 = the levels are already a percentage
+         public GuardLimits Guard = new GuardLimits();
+         public bool Verified = true;        // false = built at run time from the firmware's answers (generic mode)
+@@ -286,9 +291,24 @@ namespace Ohman {
+                 if (u.Gain > 0) p.TdpGainMax = u.Gain;
+                 p.GainOnlyUnleashed = u.GainOnlyHere;
+             }
++            if (string.Equals(board, "8E9A", StringComparison.OrdinalIgnoreCase)) Darkstar(p);
+             return p;
+         }
+ 
++        /// <summary>Darkstar (OMEN MAX, 8E9A), from its own hub log of 20-25 December 2026. Highest fan level seen: 64. The quiet
++        /// modes keep Ohman's levels; Performance and Unleashed reach the hub's 64 before the processor gets to its limit.</summary>
++        static void Darkstar(PlatformProfile p) {
++            p.FixedCeiling = true;
++            p.Curve.Ceiling = 64;
++            p.FastCurve = new FanCurve {
++                CpuTemps = new[] { 50, 55, 60, 65, 70, 75, 80, 85, 90, 95 }, CpuLevels = new[] { 23, 23, 25, 32, 39, 46, 50, 54, 59, 64 },
++                GpuTemps = new[] { 50, 55, 60, 65, 70, 75, 80, 85, 90 }, GpuLevels = new[] { 23, 25, 31, 35, 46, 46, 50, 54, 59 },
++                Ceiling = 64, UseChassis = false
++            };
++            p.TdpCap = 155;
++            p.GpuBase = new byte[] { 0, 0, 1, 87 };
++        }
++
+         sealed class UnleashedSpec { public int Gain; public bool GainOnlyHere; }
+         /// <summary>Boards whose own OGH log shows Unleashed being switched on: 0x1A {FF, 04, 0, 0}, the GPU at its
+         /// maximum (0x22 {1, 1, 1, 87}) and the shared budget at its top. Gain is OGH's TppMaxValue less TppMinValue,
+@@ -304,6 +324,8 @@ namespace Ohman {
              { "8D2F", new UnleashedSpec { Gain = 30 } },
              // OMEN Transcend 14 (2025): found and first run by 1autcA (#62).
              { "8E41", new UnleashedSpec() },
@@ -66,12 +407,35 @@ index afc6064..0efe4fe 100644
          };
  
          sealed class CpuLimitSpec { public CpuLimitRoute Via; public int[] Pl1; public int Pl2; public bool NoConcurrent; }
-@@ -312,6 +314,8 @@ namespace Ohman {
+@@ -312,6 +334,8 @@ namespace Ohman {
              // OMEN 16-xd0 (Ryzen 7 7840HS). OGH: IsTppSupport = False, so it never sends the concurrent byte, and
              // sends 0x29 {PL, PL, FF, FF} with PL 55 in Eco and L2, 60 in L7; three owners' logs agree (#21, #30, #39).
              { "8BCD", new CpuLimitSpec { Via = CpuLimitRoute.Mailbox, Pl1 = new[] { 55, 55, 60 }, NoConcurrent = true } },
-+            // Darkstar (8E9A): its own hub log, 2026-12: PL1 55 in Eco and L2, 160 in L7 and L8, PL2 210 throughout.
-+            { "8E9A", new CpuLimitSpec { Via = CpuLimitRoute.Msr, Pl1 = new[] { 55, 55, 160 }, Pl2 = 210 } },
++            // Darkstar (8E9A) is left out on purpose: its hub log only names 55 / 160 / 210 W as defaults, and no command
++            // that sets them was ever seen. The limits are read and shown, never written.
              // OMEN Transcend 14 (2025) is a candidate: OGH sets PL1 45 in L2 and 65 in L7/L8 (PL2 77) by MSR, and
              // unmanaged 0x610 reads 65 / 77, so Balanced runs about 20 W over OGH's. Not enabled: lowering every
              // owner's Balanced is a product decision, and Eco has a single source (PR #62's log).
+diff --git a/src/win/Host.cs b/src/win/Host.cs
+index 2c34220..2fae4fe 100644
+--- a/src/win/Host.cs
++++ b/src/win/Host.cs
+@@ -51,7 +51,8 @@ namespace Ohman {
+ 
+         public static void SetVendorTasks(bool disable) {
+             try {
+-                var psi = new ProcessStartInfo("schtasks.exe", "/Query /FO CSV /NH") { CreateNoWindow = true, UseShellExecute = false, RedirectStandardOutput = true };
++                string schtasks = System.IO.Path.Combine(Environment.SystemDirectory, "schtasks.exe");
++                var psi = new ProcessStartInfo(schtasks, "/Query /FO CSV /NH") { CreateNoWindow = true, UseShellExecute = false, RedirectStandardOutput = true };
+                 string csv = "";
+                 var outLines = new System.Text.StringBuilder();
+                 using (var q = new Process()) {
+@@ -66,7 +67,7 @@ namespace Ohman {
+                 foreach (string line in csv.Split('\n')) {
+                     if (!line.StartsWith("\"\\OmenInstallMonitor", StringComparison.OrdinalIgnoreCase)) continue;
+                     string task = line.Split('"')[1];
+-                    using (var c = Process.Start(new ProcessStartInfo("schtasks.exe", "/Change /TN \"" + task + "\" " + (disable ? "/DISABLE" : "/ENABLE")) { CreateNoWindow = true, UseShellExecute = false })) {
++                    using (var c = Process.Start(new ProcessStartInfo(schtasks, "/Change /TN \"" + task + "\" " + (disable ? "/DISABLE" : "/ENABLE")) { CreateNoWindow = true, UseShellExecute = false })) {
+                         if (c.WaitForExit(5000)) { if (c.ExitCode == 0) n++; else Log.Write("schtasks " + task + " rc=" + c.ExitCode); }
+                         else { try { c.Kill(); } catch { } c.WaitForExit(2000); if (!c.HasExited) Log.Write("could not stop " + task); Log.Write("schtasks " + task + " timed out"); }
+                     }
