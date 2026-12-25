@@ -1,0 +1,28 @@
+# Builds and tests the Darkstar helper. The result is an artifact of the run; nothing is released.
+name: darkstar-build
+on:
+  push:
+    branches: [darkstar]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Apply our changes to Ohman's files
+        run: git apply --ignore-whitespace darkstar/patches/darkstar.patch
+      - name: Build and test
+        shell: cmd
+        run: darkstar\build-helper.cmd
+      - name: Checksum
+        run: Get-FileHash out\DarkstarHelper.exe -Algorithm SHA256 | Format-List
+      - uses: actions/upload-artifact@v4
+        with:
+          name: darkstar-helper-x64
+          path: |
+            out/DarkstarHelper.exe
+            LICENSE
+          retention-days: 14
