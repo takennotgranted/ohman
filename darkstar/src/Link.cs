@@ -84,7 +84,7 @@ namespace Ohman {
         static readonly string[] Lights = { "static", "breathe", "cycle", "wave" };         // Engine.SetLight's effect order
 
         readonly Engine E;
-        readonly GpuClock clock;
+
         readonly string dir;
         readonly Dictionary<string, long> seen = new Dictionary<string, long>();
         readonly AutoResetEvent wake = new AutoResetEvent(false);
@@ -102,8 +102,11 @@ namespace Ohman {
         public event Action<bool> Watched;     // the panel was opened or closed
         bool wasWatched;
 
-        public Link(Engine e, GpuClock c, string folder) {
-            E = e; clock = c;
+        /// <summary>The hub is running beside the helper; the panel says so.</summary>
+        public volatile bool Hub;
+
+        public Link(Engine e, string folder) {
+            E = e;
             dir = folder ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), Folder);
             E.StateChanged += delegate { changed = true; wake.Set(); };
             E.Toast += delegate(string m, bool bad) { if (bad) { error = m; changed = true; } };
@@ -204,6 +207,18 @@ namespace Ohman {
             return true;
         }
 
+        /// <summary>The quietest a curve may be at 30, 40, 50, 60, 70, 80 and 90 degrees. The panel gets the same numbers.</summary>
+        public static readonly int[] Least = { 0, 0, 0, 20, 25, 30, 35 };
+
+        /// <summary>One line for the trial's log.</summary>
+        public string TrialLine() {
+            SensorSnapshot s = snap ?? new SensorSnapshot();
+            int[] f = E.RecentFanLevels(15);
+            return "trial: " + Modes[E.ModeIndex] + ", fan " + FanName(E.S.Fan) + (E.GuardActive ? ", GUARD" : "") + ", cpu " + Num(E.CpuTemp) + " (" + E.CpuAge.ToString("0") + " s old) " + Num(s.CpuWatts) + " W, limits "
+                + Num(s.Pl1) + "/" + Num(s.Pl2) + ", gpu " + Num(s.GpuTemp) + " " + Num(s.GpuWatts) + " W, budget " + E.CurrentTdp + ", fans asked " + E.AutoLevel1 + "/" + E.AutoLevel2 + "/"
+                + Bios.ThirdFor(E.AutoLevel1, E.AutoLevel2, E.ModeByte) + ", read " + (f == null ? "?" : string.Join("/", f));
+        }
+
         /// <summary>The complete list of what the panel can ask for. False = not a thing this laptop or this helper does.</summary>
         public bool Handle(string name, string v) {
             int n;
@@ -211,6 +226,7 @@ namespace Ohman {
                 case "mode":
                     n = Array.IndexOf(Modes, v);
                     if (n < 0 || n >= E.ModeCount) return false;
+                    if (n >= 2 && double.IsNaN(E.CpuTemp)) { error = "this mode needs the processor temperature"; return false; }
                     E.SetMode(n, false);
                     return true;
                 case "fan":
@@ -227,7 +243,7 @@ namespace Ohman {
                         if (!int.TryParse(p[i], NumberStyles.None, CultureInfo.InvariantCulture, out lv[i]) || lv[i] > 100) return false;
                         if (i > 0 && lv[i] < lv[i - 1]) return false;       // a curve that slows down as it gets hotter is a mistake
                     }
-                    if (lv[lv.Length - 1] < E.P.Curve.Fallback) return false;   // and so is one that stays quiet at the hot end
+                    for (int i = 0; i < lv.Length; i++) if (lv[i] < Least[i]) { error = "too quiet at " + Engine.CurveTemps[i] + " degrees"; return false; }
                     E.SetCurve(lv, false);
                     return true;
                 }
@@ -287,17 +303,17 @@ namespace Ohman {
             sb.Append(",\"ready\":").Append(Yes(E.BiosOk && !E.ReadOnly));
             sb.Append(",\"mode\":").Append(Str(Modes[E.ModeIndex])).Append(",\"modes\":").Append(E.ModeCount);
             sb.Append(",\"budget\":").Append(E.CurrentTdp);
-            sb.Append(",\"fan\":").Append(Str(FanName(E.S.Fan))).Append(",\"guard\":").Append(Yes(E.GuardActive));
+            sb.Append(",\"fan\":").Append(Str(FanName(E.S.Fan))).Append(",\"guard\":").Append(Yes(E.GuardActive)).Append(",\"hub\":").Append(Yes(Hub));
             sb.Append(",\"rpm\":[");
             if (fans != null) for (int i = 0; i < fans.Length; i++) sb.Append(i > 0 ? "," : "").Append(fans[i] * 100);
-            sb.Append("],\"cpu\":{\"t\":").Append(Num(s.CpuTemp)).Append(",\"load\":").Append(Num(s.CpuLoad)).Append(",\"w\":").Append(Num(s.CpuWatts));
+            sb.Append("],\"cpu\":{\"t\":").Append(Num(E.CpuTemp)).Append(",\"load\":").Append(Num(s.CpuLoad)).Append(",\"w\":").Append(Num(s.CpuWatts));
             sb.Append(",\"pl1\":").Append(Num(s.Pl1)).Append(",\"pl2\":").Append(Num(s.Pl2)).Append(",\"held\":").Append(Str(s.Throttle));
             sb.Append(",\"direct\":").Append(Yes(s.CpuFromDriver)).Append("}");
             sb.Append(",\"gpu\":{\"t\":").Append(Num(s.GpuTemp)).Append(",\"load\":").Append(Num(s.GpuLoad)).Append(",\"w\":").Append(Num(s.GpuWatts));
             sb.Append(",\"used\":").Append(Num(s.GpuMemUsed)).Append(",\"total\":").Append(Num(s.GpuMemTotal)).Append(",\"asleep\":").Append(Yes(s.GpuAsleep));
-            sb.Append(",\"core\":").Append(clock.Core).Append(",\"mem\":").Append(clock.Mem).Append("}");
+            sb.Append("}");
             sb.Append(",\"memory\":").Append(Memory());
-            sb.Append(",\"curve\":{\"top\":").Append(E.P.Curve.Ceiling).Append(",\"temps\":[").Append(Join(Engine.CurveTemps)).Append("],\"levels\":[").Append(Join(E.S.Cur.CurveLevels ?? E.VendorCurveAt(false))).Append("]}");
+            sb.Append(",\"curve\":{\"top\":").Append(E.P.Curve.Ceiling).Append(",\"least\":[").Append(Join(Least)).Append("],\"temps\":[").Append(Join(Engine.CurveTemps)).Append("],\"levels\":[").Append(Join(E.S.Cur.CurveLevels ?? E.VendorCurveAt(false))).Append("]}");
             sb.Append(",\"battery\":{\"on\":").Append(Yes(s.OnBattery)).Append(",\"pct\":").Append(s.BatteryPercent).Append("}");
             sb.Append(",\"light\":{\"there\":").Append(Yes(E.Light != null)).Append(",\"on\":").Append(E.S.Light).Append(",\"effect\":").Append(Str(Lights[Math.Max(0, Math.Min(3, E.S.LightEffect))]));
             sb.Append(",\"level\":").Append(E.S.LightLevel).Append(",\"color\":").Append(Str(E.LightColors.Length > 0 ? E.LightColors[0].Hex : "")).Append("}");
